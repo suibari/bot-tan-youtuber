@@ -1,8 +1,10 @@
 """夜の動画ポストの本文（shorts/bluesky.py）と、英語字幕の焼き込み（core）。"""
 
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 for p in (ROOT, ROOT / "shorts"):
@@ -93,66 +95,167 @@ class EnglishSubtitleTest(unittest.TestCase):
 
 
 class _Resp:
-    def __init__(self, data, ok=True):
-        self._data, self.ok = data, ok
-
-    def raise_for_status(self):
-        if not self.ok:
-            raise RuntimeError("HTTP error")
+    def __init__(self, data, status_code=200):
+        self._data = data
+        self.status_code = status_code
 
     def json(self):
         return self._data
 
 
-def _doc(pds):
-    return {"service": [{"id": "#atproto_pds", "type": "AtprotoPersonalDataServer",
+DID = "did:plc:abc"
+PDS = "https://pds.example"
+HANDLE = "bot.example"
+
+
+def _doc(pds=PDS, did=DID):
+    return {"id": did, "alsoKnownAs": [f"at://{HANDLE}"],
+            "service": [{"id": "#atproto_pds", "type": "AtprotoPersonalDataServer",
                          "serviceEndpoint": pds}]}
 
 
 class ResolvePdsTest(unittest.TestCase):
     def setUp(self):
-        self._get = bluesky.requests.get
-        self.urls = []
-
-    def tearDown(self):
-        bluesky.requests.get = self._get
+        env = patch.dict(os.environ, {}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
 
     def _stub(self, routes):
-        def get(url, params=None, timeout=None):
-            self.urls.append(url)
-            for prefix, resp in routes.items():
-                if url.startswith(prefix):
-                    return resp
-            raise AssertionError(url)
-        bluesky.requests.get = get
+        def get(url, *, allow_redirects, **kwargs):
+            self.assertFalse(allow_redirects)
+            return routes[url]
+        request = patch.object(bluesky.requests, "get", side_effect=get)
+        request.start()
+        self.addCleanup(request.stop)
 
     def test_did_plc_uses_did_document(self):
-        self._stub({"https://plc.directory/did:plc:abc": _Resp(_doc("https://pds.example/"))})
-        self.assertEqual(bluesky.resolve_pds("did:plc:abc"), "https://pds.example")
+        self._stub({f"{bluesky.PLC_DIRECTORY}/{DID}": _Resp(_doc(PDS + "/"))})
+        self.assertEqual(bluesky.resolve_pds(DID), (DID, PDS))
 
     def test_handle_is_resolved_to_did_first(self):
         self._stub({
-            f"{bluesky.PUBLIC_API}/xrpc/com.atproto.identity.resolveHandle": _Resp({"did": "did:plc:abc"}),
-            "https://plc.directory/did:plc:abc": _Resp(_doc("https://pds.example")),
+            f"{bluesky.PUBLIC_API}/xrpc/com.atproto.identity.resolveHandle": _Resp({"did": DID}),
+            f"{bluesky.PLC_DIRECTORY}/{DID}": _Resp(_doc()),
         })
-        self.assertEqual(bluesky.resolve_pds("bot.example"), "https://pds.example")
+        self.assertEqual(bluesky.resolve_pds(HANDLE), (DID, PDS))
 
     def test_did_web(self):
-        self._stub({"https://web.example/.well-known/did.json": _Resp(_doc("https://pds.example"))})
-        self.assertEqual(bluesky.resolve_pds("did:web:web.example"), "https://pds.example")
+        did = "did:web:web.example"
+        self._stub({"https://web.example/.well-known/did.json": _Resp(_doc(did=did))})
+        self.assertEqual(bluesky.resolve_pds(did), (did, PDS))
 
     def test_falls_back_to_env_then_entryway(self):
-        self._stub({"https://plc.directory/": _Resp({}, ok=False)})
-        import os
-        old = os.environ.pop("BOT_PDS_URL", None)
-        try:
-            self.assertEqual(bluesky.resolve_pds("did:plc:abc"), bluesky.ENTRYWAY)
-            os.environ["BOT_PDS_URL"] = "https://fallback.example/"
-            self.assertEqual(bluesky.resolve_pds("did:plc:abc"), "https://fallback.example")
-        finally:
-            os.environ.pop("BOT_PDS_URL", None)
-            if old is not None:
-                os.environ["BOT_PDS_URL"] = old
+        self._stub({f"{bluesky.PLC_DIRECTORY}/{DID}": _Resp({}, 503)})
+        self.assertEqual(bluesky.resolve_pds(DID), (DID, bluesky.ENTRYWAY))
+        os.environ["BOT_PDS_URL"] = "https://fallback.example/"
+        self.assertEqual(bluesky.resolve_pds(DID), (DID, "https://fallback.example"))
+
+    def test_non_https_pds_is_not_selected(self):
+        self._stub({f"{bluesky.PLC_DIRECTORY}/{DID}": _Resp(_doc("http://pds.example"))})
+        self.assertEqual(bluesky.resolve_pds(DID), (DID, bluesky.ENTRYWAY))
+        os.environ["BOT_PDS_URL"] = "http://fallback.example"
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            bluesky.resolve_pds(DID)
+
+    def test_document_for_different_did_is_rejected(self):
+        self._stub({f"{bluesky.PLC_DIRECTORY}/{DID}": _Resp(_doc(did="did:plc:other"))})
+        with self.assertRaisesRegex(RuntimeError, "主体"):
+            bluesky.resolve_pds(DID)
+
+    def test_handle_missing_from_document_is_rejected(self):
+        doc = _doc()
+        doc["alsoKnownAs"] = []
+        self._stub({
+            f"{bluesky.PUBLIC_API}/xrpc/com.atproto.identity.resolveHandle": _Resp({"did": DID}),
+            f"{bluesky.PLC_DIRECTORY}/{DID}": _Resp(doc),
+        })
+        with self.assertRaisesRegex(RuntimeError, "ハンドル"):
+            bluesky.resolve_pds(HANDLE)
+
+
+class SessionTest(unittest.TestCase):
+    def setUp(self):
+        for ctx in (
+            patch.dict(os.environ, {"BSKY_DID": DID, "BLUESKY_HANDLE": HANDLE,
+                                    "BSKY_APP_PASSWORD": "dummy-password"}, clear=True),
+            patch("builtins.print"),
+        ):
+            ctx.start()
+            self.addCleanup(ctx.stop)
+
+    def test_uses_resolved_pds_for_password_and_verified_session(self):
+        login = _Resp({"did": DID, "accessJwt": "dummy-token", "didDoc": _doc("https://other.example")})
+        with patch.object(bluesky.requests, "post", return_value=login) as post, \
+                patch.object(bluesky.requests, "get", side_effect=[
+                    _Resp(_doc()), _Resp({"did": DID}), _Resp({"token": "dummy-service-token"}),
+                ]) as get:
+            session = bluesky.Session()
+            self.assertEqual(session.service_token("did:web:video.example", "app.bsky.video.getUploadLimits"),
+                             "dummy-service-token")
+        self.assertEqual(post.call_args.args[0], PDS + "/xrpc/com.atproto.server.createSession")
+        self.assertEqual(post.call_args.kwargs["json"]["identifier"], DID)
+        self.assertFalse(post.call_args.kwargs["allow_redirects"])
+        self.assertEqual([call.args[0] for call in get.call_args_list[1:]], [
+            PDS + "/xrpc/com.atproto.server.getSession",
+            PDS + "/xrpc/com.atproto.server.getServiceAuth",
+        ])
+        for call in get.call_args_list[1:]:
+            self.assertEqual(call.kwargs["headers"], {"Authorization": "Bearer dummy-token"})
+            self.assertFalse(call.kwargs["allow_redirects"])
+
+    def test_entryway_hands_off_to_hosted_pds(self):
+        login = _Resp({"did": DID, "accessJwt": "dummy-token", "didDoc": _doc()})
+        with patch.object(bluesky.requests, "post", return_value=login) as post, \
+                patch.object(bluesky.requests, "get", side_effect=[_Resp({}, 503), _Resp({"did": DID})]) as get:
+            self.assertEqual(bluesky.Session().pds, PDS)
+        self.assertEqual(post.call_args.args[0], bluesky.ENTRYWAY + "/xrpc/com.atproto.server.createSession")
+        self.assertEqual(get.call_args.args[0], PDS + "/xrpc/com.atproto.server.getSession")
+
+    def test_different_create_session_did_is_rejected_before_token_is_used(self):
+        login = _Resp({"did": "did:plc:other", "accessJwt": "dummy-token"})
+        with patch.object(bluesky.requests, "post", return_value=login), \
+                patch.object(bluesky.requests, "get", return_value=_Resp(_doc())) as get:
+            with self.assertRaisesRegex(RuntimeError, "セッションの DID"):
+                bluesky.Session()
+        self.assertEqual(get.call_count, 1)
+
+    def test_different_verified_access_token_subject_is_rejected(self):
+        login = _Resp({"did": DID, "accessJwt": "dummy-token"})
+        with patch.object(bluesky.requests, "post", return_value=login), \
+                patch.object(bluesky.requests, "get", side_effect=[
+                    _Resp(_doc()), _Resp({"did": "did:plc:other"}),
+                ]):
+            with self.assertRaisesRegex(RuntimeError, "アクセストークンの主体"):
+                bluesky.Session()
+
+    def test_redirect_is_refused_before_consuming_login_response(self):
+        with patch.object(bluesky.requests, "post", return_value=_Resp(None, 307)) as post, \
+                patch.object(bluesky.requests, "get", return_value=_Resp(_doc())) as get:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 307"):
+                bluesky.Session()
+        self.assertEqual(post.call_count, 1)
+        self.assertFalse(post.call_args.kwargs["allow_redirects"])
+        self.assertEqual(get.call_count, 1)
+
+    def test_unresolved_handle_does_not_send_password(self):
+        del os.environ["BSKY_DID"]
+        with patch.object(bluesky.requests, "post") as post, \
+                patch.object(bluesky.requests, "get", return_value=_Resp({}, 503)):
+            with self.assertRaisesRegex(RuntimeError, "ハンドルから DID"):
+                bluesky.Session()
+        post.assert_not_called()
+
+    def test_handle_session_verifies_subject_on_configured_fallback(self):
+        del os.environ["BSKY_DID"]
+        os.environ["BOT_PDS_URL"] = PDS
+        login = _Resp({"did": DID, "accessJwt": "dummy-token"})
+        with patch.object(bluesky.requests, "post", return_value=login) as post, \
+                patch.object(bluesky.requests, "get", side_effect=[
+                    _Resp({"did": DID}), _Resp({}, 503), _Resp({"did": DID, "handle": HANDLE}),
+                ]):
+            self.assertEqual(bluesky.Session().did, DID)
+        self.assertEqual(post.call_args.args[0], PDS + "/xrpc/com.atproto.server.createSession")
+        self.assertEqual(post.call_args.kwargs["json"]["identifier"], HANDLE)
 
 
 if __name__ == "__main__":
