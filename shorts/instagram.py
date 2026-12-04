@@ -199,10 +199,13 @@ def check_token(now: float = None) -> None:
     now = now or time.time()
     try:
         res = requests.get(f"{GRAPH}/debug_token", params={"input_token": _token()},
-                           headers=_headers(), timeout=30)
+                           headers=_headers(), timeout=30, allow_redirects=False)
+        if not 200 <= res.status_code < 300:
+            raise InstagramError(f"HTTP {res.status_code}")
         data = _json(res, "debug_token").get("data", {})
-    except Exception as e:
-        print(f"[Instagram] トークンの確認に失敗（投稿は試みます）: {e}")
+    except Exception:
+        # debug_token の URL にはトークンが含まれるので通信エラーや応答本文を出力しない。
+        print("[Instagram] トークンの確認に失敗（投稿は試みます）")
         return
     if not data.get("is_valid"):
         _notify.warn("Instagram のトークンが無効です。README 5.5 の手順で作り直してください")
