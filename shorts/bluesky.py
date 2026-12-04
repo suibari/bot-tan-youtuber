@@ -37,7 +37,10 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from common.env import env_flag  # noqa: E402  (.env もここで読まれる)
 
+# PDS を DID ドキュメントから引けなかったときのログイン先。BOT_PDS_URL で上書きできる
+# （bsky-affirmative-bot と同じ変数名）
 ENTRYWAY = "https://bsky.social"
+PLC_DIRECTORY = "https://plc.directory"
 PUBLIC_API = "https://public.api.bsky.app"
 VIDEO_SERVICE = "https://video.bsky.app"
 VIDEO_SERVICE_DID = "did:web:video.bsky.app"
@@ -163,6 +166,45 @@ def fetch_display_names(dids: list[str]) -> dict[str, str]:
     return names
 
 
+def _service_pds(did_doc: dict) -> str | None:
+    for svc in (did_doc or {}).get("service", []):
+        if svc.get("id", "").endswith("#atproto_pds") and svc.get("serviceEndpoint"):
+            return svc["serviceEndpoint"].rstrip("/")
+    return None
+
+
+def resolve_pds(identifier: str) -> str:
+    """アカウントがある PDS を返す。createSession はここへ送る。
+
+    2026-12-04、botたんを pds.nagi.nexus へ移した直後に bsky.social 固定のまま
+    ログインして 401 になり、夜の動画が出なかった。PDS は DID ドキュメントから引く。
+    引けなければ BOT_PDS_URL、それも無ければ bsky.social。
+    """
+    fallback = (os.getenv("BOT_PDS_URL") or "").strip().rstrip("/") or ENTRYWAY
+    try:
+        did = identifier
+        if not did.startswith("did:"):
+            r = requests.get(f"{PUBLIC_API}/xrpc/com.atproto.identity.resolveHandle",
+                             params={"handle": identifier}, timeout=HTTP_TIMEOUT)
+            r.raise_for_status()
+            did = r.json()["did"]
+        if did.startswith("did:plc:"):
+            url = f"{PLC_DIRECTORY}/{did}"
+        elif did.startswith("did:web:"):
+            url = f"https://{did[len('did:web:'):]}/.well-known/did.json"
+        else:
+            raise ValueError(f"未対応の DID: {did}")
+        r = requests.get(url, timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        pds = _service_pds(r.json())
+        if pds:
+            return pds
+        raise ValueError("DID ドキュメントに #atproto_pds がありません")
+    except Exception as e:
+        print(f"[Bluesky] PDS の解決に失敗しました（{fallback} を使います）: {e}")
+        return fallback
+
+
 class Session:
     def __init__(self):
         identifier = os.getenv("BSKY_DID") or os.getenv("BLUESKY_HANDLE")
@@ -170,17 +212,15 @@ class Session:
         if not identifier or not password:
             raise RuntimeError("Bluesky の認証情報がありません（BSKY_DID/BLUESKY_HANDLE と "
                                "BSKY_APP_PASSWORD/BLUESKY_PASSWORD）")
-        r = requests.post(f"{ENTRYWAY}/xrpc/com.atproto.server.createSession",
+        login_pds = resolve_pds(identifier)
+        r = requests.post(f"{login_pds}/xrpc/com.atproto.server.createSession",
                           json={"identifier": identifier, "password": password},
                           timeout=HTTP_TIMEOUT)
         r.raise_for_status()
         data = r.json()
         self.did = data["did"]
         self.jwt = data["accessJwt"]
-        self.pds = ENTRYWAY
-        for svc in (data.get("didDoc") or {}).get("service", []):
-            if svc.get("id", "").endswith("#atproto_pds"):
-                self.pds = svc["serviceEndpoint"].rstrip("/")
+        self.pds = _service_pds(data.get("didDoc")) or login_pds
         print(f"[Bluesky] ログイン: {self.did} (PDS {self.pds})")
 
     def _headers(self) -> dict:

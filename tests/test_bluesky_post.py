@@ -92,5 +92,68 @@ class EnglishSubtitleTest(unittest.TestCase):
                 self.assertLessEqual(ov["end"], 5.0)
 
 
+class _Resp:
+    def __init__(self, data, ok=True):
+        self._data, self.ok = data, ok
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise RuntimeError("HTTP error")
+
+    def json(self):
+        return self._data
+
+
+def _doc(pds):
+    return {"service": [{"id": "#atproto_pds", "type": "AtprotoPersonalDataServer",
+                         "serviceEndpoint": pds}]}
+
+
+class ResolvePdsTest(unittest.TestCase):
+    def setUp(self):
+        self._get = bluesky.requests.get
+        self.urls = []
+
+    def tearDown(self):
+        bluesky.requests.get = self._get
+
+    def _stub(self, routes):
+        def get(url, params=None, timeout=None):
+            self.urls.append(url)
+            for prefix, resp in routes.items():
+                if url.startswith(prefix):
+                    return resp
+            raise AssertionError(url)
+        bluesky.requests.get = get
+
+    def test_did_plc_uses_did_document(self):
+        self._stub({"https://plc.directory/did:plc:abc": _Resp(_doc("https://pds.example/"))})
+        self.assertEqual(bluesky.resolve_pds("did:plc:abc"), "https://pds.example")
+
+    def test_handle_is_resolved_to_did_first(self):
+        self._stub({
+            f"{bluesky.PUBLIC_API}/xrpc/com.atproto.identity.resolveHandle": _Resp({"did": "did:plc:abc"}),
+            "https://plc.directory/did:plc:abc": _Resp(_doc("https://pds.example")),
+        })
+        self.assertEqual(bluesky.resolve_pds("bot.example"), "https://pds.example")
+
+    def test_did_web(self):
+        self._stub({"https://web.example/.well-known/did.json": _Resp(_doc("https://pds.example"))})
+        self.assertEqual(bluesky.resolve_pds("did:web:web.example"), "https://pds.example")
+
+    def test_falls_back_to_env_then_entryway(self):
+        self._stub({"https://plc.directory/": _Resp({}, ok=False)})
+        import os
+        old = os.environ.pop("BOT_PDS_URL", None)
+        try:
+            self.assertEqual(bluesky.resolve_pds("did:plc:abc"), bluesky.ENTRYWAY)
+            os.environ["BOT_PDS_URL"] = "https://fallback.example/"
+            self.assertEqual(bluesky.resolve_pds("did:plc:abc"), "https://fallback.example")
+        finally:
+            os.environ.pop("BOT_PDS_URL", None)
+            if old is not None:
+                os.environ["BOT_PDS_URL"] = old
+
+
 if __name__ == "__main__":
     unittest.main()
