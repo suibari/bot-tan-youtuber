@@ -166,78 +166,158 @@ def fetch_display_names(dids: list[str]) -> dict[str, str]:
     return names
 
 
-def _service_pds(did_doc: dict) -> str | None:
-    for svc in (did_doc or {}).get("service", []):
-        if svc.get("id", "").endswith("#atproto_pds") and svc.get("serviceEndpoint"):
-            return svc["serviceEndpoint"].rstrip("/")
+def _https_origin(value: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"https://(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::[0-9]+)?/?", value
+    ):
+        raise ValueError("PDS の URL は HTTPS のオリジンを指定してください")
+    origin = urlparse(value)
+    host = origin.hostname
+    port = origin.port
+    if ":" in host:
+        host = f"[{host}]"
+    return f"https://{host}" if port in (None, 443) else f"https://{host}:{port}"
+
+
+def _service_pds(did_doc: dict, did: str) -> str | None:
+    for svc in did_doc.get("service", []):
+        if (svc.get("id") in ("#atproto_pds", f"{did}#atproto_pds")
+                and svc.get("type") == "AtprotoPersonalDataServer"):
+            return _https_origin(svc.get("serviceEndpoint"))
     return None
 
 
-def resolve_pds(identifier: str) -> str:
-    """アカウントがある PDS を返す。createSession はここへ送る。
+def resolve_pds(identifier: str) -> tuple[str, str]:
+    """ログイン対象の DID と createSession の送信先を返す。
 
     2026-12-04、botたんを pds.nagi.nexus へ移した直後に bsky.social 固定のまま
     ログインして 401 になり、夜の動画が出なかった。PDS は DID ドキュメントから引く。
-    引けなければ BOT_PDS_URL、それも無ければ bsky.social。
+    DID が既知で PDS を引けなければ BOT_PDS_URL、それも無ければ bsky.social。
     """
-    fallback = (os.getenv("BOT_PDS_URL") or "").strip().rstrip("/") or ENTRYWAY
-    try:
-        did = identifier
-        if not did.startswith("did:"):
+    did = identifier
+    handle = None
+    if not identifier.startswith("did:"):
+        handle = identifier.lower()
+        try:
             r = requests.get(f"{PUBLIC_API}/xrpc/com.atproto.identity.resolveHandle",
-                             params={"handle": identifier}, timeout=HTTP_TIMEOUT)
-            r.raise_for_status()
+                             params={"handle": handle}, timeout=HTTP_TIMEOUT, allow_redirects=False)
+            if r.status_code != 200:
+                raise ValueError
             did = r.json()["did"]
+        except (requests.RequestException, KeyError, TypeError, ValueError):
+            raise RuntimeError("Bluesky のハンドルから DID を確認できません") from None
+    if not isinstance(did, str) or not re.fullmatch(r"did:[a-z]+:[a-zA-Z0-9._:%-]+", did):
+        raise RuntimeError("Bluesky の DID の形式が不正です")
+
+    doc = None
+    try:
         if did.startswith("did:plc:"):
             url = f"{PLC_DIRECTORY}/{did}"
-        elif did.startswith("did:web:"):
-            url = f"https://{did[len('did:web:'):]}/.well-known/did.json"
+        elif re.fullmatch(r"did:web:[a-zA-Z0-9.-]+", did):
+            url = f"https://{did.removeprefix('did:web:')}/.well-known/did.json"
         else:
-            raise ValueError(f"未対応の DID: {did}")
-        r = requests.get(url, timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
-        pds = _service_pds(r.json())
+            raise ValueError
+        r = requests.get(url, timeout=HTTP_TIMEOUT, allow_redirects=False)
+        if r.status_code == 200:
+            doc = r.json()
+    except (requests.RequestException, ValueError):
+        pass
+    if isinstance(doc, dict):
+        if doc.get("id") != did:
+            raise RuntimeError("Bluesky の DID ドキュメントの主体が一致しません")
+        if handle is not None:
+            aliases = doc.get("alsoKnownAs")
+            if not isinstance(aliases, list):
+                aliases = []
+            claimed = next((alias[5:].lower() for alias in aliases
+                            if isinstance(alias, str) and re.fullmatch(r"at://[a-zA-Z0-9.-]+", alias)), None)
+            if claimed != handle:
+                raise RuntimeError("Bluesky の DID ドキュメントのハンドルが一致しません")
+        try:
+            pds = _service_pds(doc, did)
+        except (AttributeError, TypeError, ValueError):
+            pds = None
         if pds:
-            return pds
-        raise ValueError("DID ドキュメントに #atproto_pds がありません")
-    except Exception as e:
-        print(f"[Bluesky] PDS の解決に失敗しました（{fallback} を使います）: {e}")
-        return fallback
+            return did, pds
+
+    fallback = (os.getenv("BOT_PDS_URL") or "").strip().rstrip("/") or ENTRYWAY
+    print("[Bluesky] PDS の解決に失敗しました（既定の手順で代替先を使います）")
+    return did, _https_origin(fallback)
+
+
+def _credential_request(method, url: str, **kwargs) -> requests.Response:
+    try:
+        response = method(url, allow_redirects=False, **kwargs)
+    except requests.RequestException:
+        raise RuntimeError("Bluesky の認証付きリクエストで通信に失敗しました") from None
+    if 300 <= response.status_code < 400:
+        raise RuntimeError(f"Bluesky の認証付きリクエストが転送されました: HTTP {response.status_code}")
+    return response
+
+
+def _response_json(response: requests.Response, operation: str) -> dict:
+    if not 200 <= response.status_code < 300:
+        raise RuntimeError(f"{operation} が失敗しました: HTTP {response.status_code}")
+    try:
+        data = response.json()
+    except ValueError:
+        raise RuntimeError(f"{operation} の応答を読み取れません") from None
+    if not isinstance(data, dict):
+        raise RuntimeError(f"{operation} の応答形式が不正です")
+    return data
 
 
 class Session:
     def __init__(self):
-        identifier = os.getenv("BSKY_DID") or os.getenv("BLUESKY_HANDLE")
+        configured_did = os.getenv("BSKY_DID")
+        identifier = configured_did or os.getenv("BLUESKY_HANDLE")
         password = os.getenv("BSKY_APP_PASSWORD") or os.getenv("BLUESKY_PASSWORD")
         if not identifier or not password:
             raise RuntimeError("Bluesky の認証情報がありません（BSKY_DID/BLUESKY_HANDLE と "
                                "BSKY_APP_PASSWORD/BLUESKY_PASSWORD）")
-        login_pds = resolve_pds(identifier)
-        r = requests.post(f"{login_pds}/xrpc/com.atproto.server.createSession",
-                          json={"identifier": identifier, "password": password},
-                          timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
-        data = r.json()
-        self.did = data["did"]
-        self.jwt = data["accessJwt"]
-        self.pds = _service_pds(data.get("didDoc")) or login_pds
+        if configured_did and not configured_did.startswith("did:"):
+            raise RuntimeError("BSKY_DID には DID を設定してください")
+        did, login_pds = resolve_pds(identifier)
+        r = _credential_request(requests.post, f"{login_pds}/xrpc/com.atproto.server.createSession",
+                                json={"identifier": identifier, "password": password},
+                                timeout=HTTP_TIMEOUT)
+        data = _response_json(r, "createSession")
+        if data.get("did") != did:
+            raise RuntimeError("Bluesky のセッションの DID がログイン対象と一致しません")
+        jwt = data.get("accessJwt")
+        if not isinstance(jwt, str) or not jwt:
+            raise RuntimeError("Bluesky のセッションにアクセストークンがありません")
+        pds = login_pds
+        doc = data.get("didDoc")
+        if doc is not None and (not isinstance(doc, dict) or doc.get("id") != did):
+            raise RuntimeError("Bluesky のセッションの DID ドキュメントの主体が一致しません")
+        if login_pds == ENTRYWAY and doc:
+            # Bluesky の公式入口は収容先 PDS をセッション応答で返す。
+            pds = _service_pds(doc, did) or login_pds
+        session = _credential_request(requests.get, f"{pds}/xrpc/com.atproto.server.getSession",
+                                      headers={"Authorization": f"Bearer {jwt}"}, timeout=HTTP_TIMEOUT)
+        subject = _response_json(session, "getSession")
+        if subject.get("did") != did:
+            raise RuntimeError("Bluesky のアクセストークンの主体がログイン対象と一致しません")
+        if not identifier.startswith("did:") and subject.get("handle") != identifier.lower():
+            raise RuntimeError("Bluesky のセッションのハンドルがログイン対象と一致しません")
+        self.pds = pds
+        self.did = did
+        self.jwt = jwt
         print(f"[Bluesky] ログイン: {self.did} (PDS {self.pds})")
 
     def _headers(self) -> dict:
         return {"Authorization": f"Bearer {self.jwt}"}
 
     def get(self, nsid: str, **params) -> dict:
-        r = requests.get(f"{self.pds}/xrpc/{nsid}", params=params, headers=self._headers(),
-                         timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
-        return r.json()
+        r = _credential_request(requests.get, f"{self.pds}/xrpc/{nsid}",
+                                params=params, headers=self._headers(), timeout=HTTP_TIMEOUT)
+        return _response_json(r, nsid)
 
     def post(self, nsid: str, body: dict) -> dict:
-        r = requests.post(f"{self.pds}/xrpc/{nsid}", json=body, headers=self._headers(),
-                          timeout=HTTP_TIMEOUT)
-        if not r.ok:
-            raise RuntimeError(f"{nsid} が失敗しました: HTTP {r.status_code} {r.text[:300]}")
-        return r.json()
+        r = _credential_request(requests.post, f"{self.pds}/xrpc/{nsid}",
+                                json=body, headers=self._headers(), timeout=HTTP_TIMEOUT)
+        return _response_json(r, nsid)
 
     def service_token(self, aud: str, lxm: str, ttl_sec: int = 1800) -> str:
         exp = int(time.time()) + ttl_sec
@@ -252,26 +332,31 @@ def upload_video(sess: Session, mp4_path: str) -> dict:
 
     # 1日の上限（本数・容量）に掛かっていないか先に確かめる。掛かっていたら上げても弾かれる
     limits_token = sess.service_token(VIDEO_SERVICE_DID, "app.bsky.video.getUploadLimits")
-    r = requests.get(f"{VIDEO_SERVICE}/xrpc/app.bsky.video.getUploadLimits",
-                     headers={"Authorization": f"Bearer {limits_token}"}, timeout=HTTP_TIMEOUT)
+    r = _credential_request(requests.get, f"{VIDEO_SERVICE}/xrpc/app.bsky.video.getUploadLimits",
+                            headers={"Authorization": f"Bearer {limits_token}"}, timeout=HTTP_TIMEOUT)
     if r.ok and r.json().get("canUpload") is False:
-        raise RuntimeError(f"Bluesky の動画アップロード上限に達しています: {r.json()}")
+        raise RuntimeError("Bluesky の動画アップロード上限に達しています")
 
     name = f"bottan_night_{int(time.time())}.mp4"
     print(f"[Bluesky] 動画をアップロード中（{size / 1e6:.1f}MB）...")
     with open(mp4_path, "rb") as f:
-        r = requests.post(f"{VIDEO_SERVICE}/xrpc/app.bsky.video.uploadVideo",
-                          params={"did": sess.did, "name": name},
-                          headers={"Authorization": f"Bearer {upload_token}",
-                                   "Content-Type": "video/mp4",
-                                   "Content-Length": str(size)},
-                          data=f, timeout=UPLOAD_TIMEOUT)
-    data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
+        r = _credential_request(requests.post, f"{VIDEO_SERVICE}/xrpc/app.bsky.video.uploadVideo",
+                                params={"did": sess.did, "name": name},
+                                headers={"Authorization": f"Bearer {upload_token}",
+                                         "Content-Type": "video/mp4",
+                                         "Content-Length": str(size)},
+                                data=f, timeout=UPLOAD_TIMEOUT)
+    data = {}
+    if r.headers.get("content-type", "").startswith("application/json") and (r.ok or r.status_code == 409):
+        try:
+            data = r.json()
+        except ValueError:
+            raise RuntimeError("uploadVideo の応答を読み取れません") from None
     # 同じ動画を上げ直すと 409 で既存のジョブが返る。そのジョブを待てばよい
     job = data.get("jobStatus") or data
     job_id = job.get("jobId")
     if not job_id:
-        raise RuntimeError(f"uploadVideo が失敗しました: HTTP {r.status_code} {r.text[:300]}")
+        raise RuntimeError(f"uploadVideo が失敗しました: HTTP {r.status_code}")
 
     deadline = time.time() + JOB_TIMEOUT_SEC
     while True:
@@ -279,9 +364,9 @@ def upload_video(sess: Session, mp4_path: str) -> dict:
             print(f"[Bluesky] 変換完了: {job['blob']['ref']['$link']}")
             return job["blob"]
         if job.get("state") == "JOB_STATE_FAILED":
-            raise RuntimeError(f"Bluesky の動画変換に失敗しました: {job.get('error') or job}")
+            raise RuntimeError("Bluesky の動画変換に失敗しました")
         if time.time() > deadline:
-            raise TimeoutError(f"Bluesky の動画変換が {JOB_TIMEOUT_SEC}秒で終わりませんでした: {job}")
+            raise TimeoutError(f"Bluesky の動画変換が {JOB_TIMEOUT_SEC}秒で終わりませんでした")
         time.sleep(JOB_POLL_SEC)
         r = requests.get(f"{VIDEO_SERVICE}/xrpc/app.bsky.video.getJobStatus",
                          params={"jobId": job_id}, timeout=HTTP_TIMEOUT)
