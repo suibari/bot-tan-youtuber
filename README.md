@@ -379,4 +379,4 @@ journalctl --user -u bottan-unity-license.service -n 50 --no-pager
 
 本リポジトリのソフトウェアは[MIT License](./LICENSE)で公開しています。音声・背景・BGM・効果音・キャラクター素材には、それぞれの利用条件が適用されます。背景のクレジットは`data/background_credit.txt`、BGMは`data/bgm/CREDIT.md`を参照してください。
 
-音声の利用条件と公開時のクレジットは`bot-tan-tts`のREADMEを参照してください。参照音声を用いたYouTube公開の扱いには未確認事項があり、現行の`VOICEVOX:春日部つむぎ`表記を維持しています。
+音声の利用条件は`bot-tan-tts`のREADMEを参照してください。声は Qwen3-TTS で設計した botたんのオリジナルボイス（`bottan_qc2`）を Irodori-TTS で読んだものです（春日部つむぎの音声を参照にするのはやめました。bot-tan-convo#6）。公開時のボイスのクレジットは`common/voice.py`の`voice_credit()`が作り、その回に Irodori が使えず VOICEVOX で読んだ文があったときだけ`VOICEVOX:春日部つむぎ`を添えます。配信の概要欄は配信前に書くため、常に両方を書きます。

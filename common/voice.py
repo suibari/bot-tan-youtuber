@@ -39,6 +39,35 @@ IRODORI_HOOK_VOICE = os.getenv("IRODORI_HOOK_VOICE", IRODORI_VOICE)
 # 聞き取りやすさを優先し、標準速度で合成する。
 IRODORI_SPEED = env_float("IRODORI_SPEED", 1.0)
 _deadline = ContextVar("irodori_deadline", default=None)
+# このプロセスで実際に音声を作ったエンジン（"irodori" / "voicevox"）。動画の説明欄のクレジットに使う。
+# 字幕の時刻に VOICEVOX の audio_query だけを使うのは音声を作っていないので数えない
+_engines_used: set[str] = set()
+
+# 公開するときの声のクレジット。Irodori-TTS（MIT）と Qwen3-TTS（Apache-2.0）は生成した音声に表記を
+# 求めていないが、声の出どころを書いておく。VOICEVOX（春日部つむぎ）は使ったら表記が必須
+# （bot-tan-convo#6。つむぎの音声を Irodori の参照にするのはやめた）
+_CREDIT_ORIGINAL = """ボイス: 全肯定botたん オリジナルボイス
+・音声合成: Irodori-TTS (Aratako)
+・声の設計: Qwen3-TTS (Qwen)"""
+_CREDIT_VOICEVOX = "VOICEVOX:春日部つむぎ"
+
+
+def engines_used() -> frozenset[str]:
+    return frozenset(_engines_used)
+
+
+def voice_credit(engines=None) -> str:
+    """説明欄のボイスのクレジット。engines は実際に使ったエンジン。
+
+    分からないとき（None・空。配信の概要欄のように先に書くときなど）は、Irodori が使えないと VOICEVOX で
+    読むので両方を書く。書かないほうが規約違反になる側（VOICEVOX）は、迷ったら書く。
+    """
+    engines = set(engines or ()) or ({"irodori", "voicevox"} if TTS_ENGINE == "irodori" else {"voicevox"})
+    if "irodori" not in engines:
+        return f"ボイス: {_CREDIT_VOICEVOX}"
+    if "voicevox" not in engines:
+        return _CREDIT_ORIGINAL
+    return f"{_CREDIT_ORIGINAL}\n・一部の音声: {_CREDIT_VOICEVOX}"
 
 IRODORI_TIMEOUT = (env_float("IRODORI_CONNECT_TIMEOUT_SEC", 3),
                    env_float("IRODORI_READ_TIMEOUT_SEC", 30))
@@ -174,9 +203,13 @@ def warmup(*, require_irodori: bool = False, recovery_timeout: float = 30) -> fl
     """
     output = Path(tempfile.gettempdir()) / f"voicevox_warmup_{os.getpid()}.wav"
     started = time.monotonic()
+    before = set(_engines_used)
     try:
         engine = synthesize("今日もよろしくね。", output, wait_load=True,
                             recovery_timeout=recovery_timeout)
+        # 捨てる音声なので、クレジットに数えない
+        _engines_used.clear()
+        _engines_used.update(before)
         if require_irodori and engine != "irodori":
             raise RuntimeError("Irodori の実合成を確認できませんでした")
         elapsed = time.monotonic() - started
@@ -304,8 +337,10 @@ def synthesize(text: str, output_path, extra_params: dict = None,
                 else:
                     Path(output_path).write_bytes(audio)
                     print(f"[TTS] engine=irodori text={text[:40]!r}")
+                    _engines_used.add("irodori")
                     return "irodori"
         _synthesize_voicevox(text, output_path, extra_params)
+        _engines_used.add("voicevox")
         return "voicevox"
     finally:
         _deadline.reset(token)

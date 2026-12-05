@@ -66,6 +66,7 @@ def upcoming_schedules(now: datetime | None = None, count: int = 2
 
 
 def broadcast_text(scheduled_start: datetime) -> tuple[str, str]:
+    from common.voice import voice_credit
     local_start = scheduled_start.astimezone(JST)
     title = f"【全肯定botたん】夜のおしゃべり配信 {local_start:%Y年%-m月%-d日}"
     weekday = "月火水木金土日"[local_start.weekday()]
@@ -73,6 +74,7 @@ def broadcast_text(scheduled_start: datetime) -> tuple[str, str]:
         "全肯定botたんが、コメントに全部お返事する1時間の配信だよ。\n"
         f"{local_start:%Y年%-m月%-d日}（{weekday}）{local_start:%H:%M}からやるよ。"
         "気軽に話しかけてね。\n\n"
-        "ボイス: VOICEVOX:春日部つむぎ\n"
+        # 配信の前に書くので、VOICEVOX で読む文が出るかは分からない。両方を書く
+        f"{voice_credit()}\n"
     )
     return title, description
