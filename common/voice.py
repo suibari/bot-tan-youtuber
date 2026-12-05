@@ -33,7 +33,8 @@ TTS_ENGINE = os.getenv("TTS_ENGINE", "irodori").lower()
 if TTS_ENGINE not in {"irodori", "voicevox"}:
     raise ValueError(f"未対応の TTS_ENGINE: {TTS_ENGINE}")
 IRODORI_URL = os.getenv("IRODORI_URL", "http://localhost:10110").rstrip("/")
-IRODORI_VOICE = os.getenv("IRODORI_VOICE", "tsumugi")
+# botたんの声。Qwen3-TTS で設計した声を参照音声にしたもの（春日部つむぎから替えた。bot-tan-convo#6）
+IRODORI_VOICE = os.getenv("IRODORI_VOICE", "bottan_qc2")
 IRODORI_HOOK_VOICE = os.getenv("IRODORI_HOOK_VOICE", IRODORI_VOICE)
 # 聞き取りやすさを優先し、標準速度で合成する。
 IRODORI_SPEED = env_float("IRODORI_SPEED", 1.0)
