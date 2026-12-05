@@ -24,6 +24,14 @@ class BgmTest(unittest.TestCase):
             # 使えないなら GPU も空けない（ollama を無駄に追い出さない）
             release.assert_not_called()
 
+    def test_release_keeps_irodori_loaded(self):
+        # Irodori は別の GPU（RTX 5060 Ti）にいる。下ろしても BGM の GPU は空かず、会話の声が VOICEVOX に落ちる
+        from common import ardy, voice
+        with mock.patch.object(ardy, "_free_ollama"), mock.patch.object(ardy, "_free_imagegen"), \
+                mock.patch.object(voice.requests, "post") as post:
+            bgm._release_gpu()
+        self.assertFalse(any(str(c.args[0]).endswith("/unload") for c in post.call_args_list if c.args))
+
     def test_disabled_returns_none(self):
         with mock.patch.object(bgm, "BGM_GENERATE", False):
             self.assertIsNone(bgm.generate("night", Path("/tmp")))

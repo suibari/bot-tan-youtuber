@@ -46,7 +46,7 @@ def start_server(log_dir=None):
     モデル読み込みに4〜5分かかるので、配信の準備フェーズ（20:40）で先に呼ぶこと。
     """
     return ardy.start(mem_wait_sec=0, reuse=False, log_dir=log_dir,
-                      fallback_msg=_FALLBACK, release_tts=False)
+                      fallback_msg=_FALLBACK)
 
 
 def wait_ready(timeout: float = None) -> bool:
