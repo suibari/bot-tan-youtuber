@@ -337,7 +337,7 @@ def kill_stray_server() -> None:
 
 
 def start(mem_wait_sec: float = None, reuse: bool = None, log_dir=None,
-          fallback_msg: str = FALLBACK_MSG_SHORTS, low_priority: bool = False, release_tts: bool = True):
+          fallback_msg: str = FALLBACK_MSG_SHORTS, low_priority: bool = False):
     """ARDYサーバーを起動する。
 
     既に起動済みで reuse=True ならそれを再利用し None を返す
@@ -361,11 +361,8 @@ def start(mem_wait_sec: float = None, reuse: bool = None, log_dir=None,
     if not available(fallback_msg):
         return None
 
-    # 起動時のGPUメモリを確保する。解放後も音声はVOICEVOXで継続できる。
-    from common.voice import unload_irodori
-    if release_tts and not unload_irodori():
-        print("[ARDY] Irodori を解放できないため起動を見送ります")
-        return None
+    # Irodori は下ろさない。ARDY は RTX 5070 Ti、Irodori は RTX 5060 Ti で、下ろしても ARDY の GPU は空かない
+    # （下ろすと会話の返事が VOICEVOX に落ちる。bot-tan-tts、2026-12-05）
 
     # サーバーは約15GB必要。足りないまま起動すると読み込み自体がスワップで
     # 10分以上かかる（実測: 600秒待っても準備完了にならず）ので、空くまで待つ

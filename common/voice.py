@@ -310,21 +310,6 @@ def synthesize(text: str, output_path, extra_params: dict = None,
         _deadline.reset(token)
 
 
-def unload_irodori() -> bool:
-    """GPU処理前に解放し、未ロードになったことまで確認する。"""
-    if TTS_ENGINE != "irodori":
-        return True
-    try:
-        response = requests.post(f"{IRODORI_URL}/unload", timeout=IRODORI_TIMEOUT)
-        response.raise_for_status()
-        response = requests.get(f"{IRODORI_URL}/health", timeout=IRODORI_TIMEOUT)
-        response.raise_for_status()
-        return response.json().get("loaded") is False
-    except (requests.RequestException, ValueError) as error:
-        print(f"[TTS] Irodori の解放失敗: {error}")
-        return False
-
-
 def concat_wavs(paths: list, output_path) -> None:
     """同一フォーマットのWAVを1本に結合する（`-c copy` 相当）。"""
     if not paths:

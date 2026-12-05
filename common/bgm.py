@@ -68,12 +68,15 @@ def build_caption(kind: str, rng: random.Random = random) -> str:
 
 
 def _release_gpu() -> None:
-    """ARDY の起動前と同じ手順で ollama・画像生成・Irodori を空ける。"""
+    """BGM を作る GPU（BGM_CUDA_DEVICES、RTX 5070 Ti）を使う ollama・画像生成を空ける。
+
+    Irodori は下ろさない。Irodori は会話の llama-server と RTX 5060 Ti に同居していて、下ろしても
+    こちらの GPU は空かない。下ろすと会話の返事が VOICEVOX に落ち、空きの少ない 5060 Ti では
+    載せ直せないこともあった（bot-tan-tts、2026-12-05）。
+    """
     from common.ardy import _free_imagegen, _free_ollama
-    from common.voice import unload_irodori
     _free_ollama()
     _free_imagegen()
-    unload_irodori()
 
 
 def generate(kind: str, out_dir: Path) -> Path | None:

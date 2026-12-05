@@ -104,11 +104,6 @@ class IrodoriTest(unittest.TestCase):
         with patch.object(voice.requests, 'get', side_effect=[fallback, requests.ConnectionError()]):
             self.assertIn('つむぎ', voice.health_check())
 
-    def test_unload_failure_is_nonfatal(self):
-        with patch.object(voice.requests, 'post', side_effect=requests.ConnectionError()) as post:
-            voice.unload_irodori()
-        self.assertTrue(post.call_args.args[0].endswith('/unload'))
-
 
 if __name__ == '__main__':
     unittest.main()

@@ -102,21 +102,13 @@ class RecoveryTest(unittest.TestCase):
             self.assertIsNone(ardy.generate_spec('/tmp/unused.json', text='wave', duration=1))
         handler.assert_called_once()
 
-    def test_failed_release_prevents_ardy_start(self):
+    def test_ardy_start_does_not_unload_tts(self):
+        # Irodori は別の GPU（RTX 5060 Ti）にいる。下ろしても ARDY の GPU は空かず、会話の声が VOICEVOX に落ちる
         with patch.object(ardy, 'available', return_value=True), \
-                patch.object(voice, 'unload_irodori', return_value=False), \
-                patch.object(ardy, 'wait_memory') as memory, \
-                patch.object(ardy.subprocess, 'Popen') as spawn:
-            self.assertIsNone(ardy.start())
-        memory.assert_not_called()
-        spawn.assert_not_called()
-
-    def test_live_start_does_not_unload_tts(self):
-        with patch.object(ardy, 'available', return_value=True), \
-                patch.object(voice, 'unload_irodori') as unload, \
+                patch.object(voice.requests, 'post') as post, \
                 patch.object(ardy, 'wait_memory', return_value=False):
-            ardy.start(release_tts=False)
-        unload.assert_not_called()
+            ardy.start()
+        self.assertFalse(any(str(c.args[0]).endswith('/unload') for c in post.call_args_list if c.args))
 
 
 class WorkerTest(unittest.TestCase):
