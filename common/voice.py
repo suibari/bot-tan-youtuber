@@ -34,14 +34,15 @@ if TTS_ENGINE not in {"irodori", "voicevox"}:
     raise ValueError(f"未対応の TTS_ENGINE: {TTS_ENGINE}")
 IRODORI_URL = os.getenv("IRODORI_URL", "http://localhost:10110").rstrip("/")
 # botたんの声。Qwen3-TTS で設計した声を参照音声にしたもの（春日部つむぎから替えた。bot-tan-convo#6）
-IRODORI_VOICE = os.getenv("IRODORI_VOICE", "bottan_qc2")
+_ORIGINAL_VOICE = "bottan_qc2"
+IRODORI_VOICE = os.getenv("IRODORI_VOICE", _ORIGINAL_VOICE)
 IRODORI_HOOK_VOICE = os.getenv("IRODORI_HOOK_VOICE", IRODORI_VOICE)
 # 聞き取りやすさを優先し、標準速度で合成する。
 IRODORI_SPEED = env_float("IRODORI_SPEED", 1.0)
 _deadline = ContextVar("irodori_deadline", default=None)
-# このプロセスで実際に音声を作ったエンジン（"irodori" / "voicevox"）。動画の説明欄のクレジットに使う。
+# このプロセスで実際に音声を作ったエンジンと Irodori の参照音声。動画の説明欄で使う。
 # 字幕の時刻に VOICEVOX の audio_query だけを使うのは音声を作っていないので数えない
-_engines_used: set[str] = set()
+_voice_sources: set[tuple[str, str | None]] = set()
 
 # 公開するときの声のクレジット。Irodori-TTS（MIT）と Qwen3-TTS（Apache-2.0）は生成した音声に表記を
 # 求めていないが、声の出どころを書いておく。VOICEVOX（春日部つむぎ）は使ったら表記が必須
@@ -52,22 +53,25 @@ _CREDIT_ORIGINAL = """ボイス: 全肯定botたん オリジナルボイス
 _CREDIT_VOICEVOX = "VOICEVOX:春日部つむぎ"
 
 
-def engines_used() -> frozenset[str]:
-    return frozenset(_engines_used)
+def voice_credit(*, recorded: bool = False) -> str:
+    """収録で使った音声の表記。事前作成時や記録がない場合は候補を表記する。"""
+    sources = _voice_sources.copy() if recorded else set()
+    if not sources:
+        sources.add(("voicevox", None))
+        if TTS_ENGINE == "irodori":
+            sources.update({("irodori", IRODORI_VOICE), ("irodori", IRODORI_HOOK_VOICE)})
 
-
-def voice_credit(engines=None) -> str:
-    """説明欄のボイスのクレジット。engines は実際に使ったエンジン。
-
-    分からないとき（None・空。配信の概要欄のように先に書くときなど）は、Irodori が使えないと VOICEVOX で
-    読むので両方を書く。書かないほうが規約違反になる側（VOICEVOX）は、迷ったら書く。
-    """
-    engines = set(engines or ()) or ({"irodori", "voicevox"} if TTS_ENGINE == "irodori" else {"voicevox"})
-    if "irodori" not in engines:
-        return f"ボイス: {_CREDIT_VOICEVOX}"
-    if "voicevox" not in engines:
-        return _CREDIT_ORIGINAL
-    return f"{_CREDIT_ORIGINAL}\n・一部の音声: {_CREDIT_VOICEVOX}"
+    credits = []
+    irodori_voices = {name for engine, name in sources if engine == "irodori"}
+    if _ORIGINAL_VOICE in irodori_voices:
+        credits.append(_CREDIT_ORIGINAL)
+    if irodori_voices - {_ORIGINAL_VOICE}:
+        credits.append("・一部の音声: Irodori-TTS (Aratako、別の参照音声)" if credits
+                       else "ボイス: Irodori-TTS (Aratako)")
+    if ("voicevox", None) in sources:
+        prefix = "・一部の音声:" if credits else "ボイス:"
+        credits.append(f"{prefix} {_CREDIT_VOICEVOX}")
+    return "\n".join(credits)
 
 IRODORI_TIMEOUT = (env_float("IRODORI_CONNECT_TIMEOUT_SEC", 3),
                    env_float("IRODORI_READ_TIMEOUT_SEC", 30))
@@ -203,13 +207,10 @@ def warmup(*, require_irodori: bool = False, recovery_timeout: float = 30) -> fl
     """
     output = Path(tempfile.gettempdir()) / f"voicevox_warmup_{os.getpid()}.wav"
     started = time.monotonic()
-    before = set(_engines_used)
     try:
-        engine = synthesize("今日もよろしくね。", output, wait_load=True,
-                            recovery_timeout=recovery_timeout)
         # 捨てる音声なので、クレジットに数えない
-        _engines_used.clear()
-        _engines_used.update(before)
+        engine = synthesize("今日もよろしくね。", output, wait_load=True,
+                            recovery_timeout=recovery_timeout, record_credit=False)
         if require_irodori and engine != "irodori":
             raise RuntimeError("Irodori の実合成を確認できませんでした")
         elapsed = time.monotonic() - started
@@ -249,7 +250,7 @@ def _synthesize_voicevox(text: str, output_path, extra_params: dict = None) -> N
     Path(output_path).write_bytes(synth_res.content)
 
 
-def _irodori_wav(text: str, extra_params: dict, wait_load: bool) -> bytes:
+def _irodori_wav(text: str, extra_params: dict, wait_load: bool, *, voice_name: str) -> bytes:
     """読み補正後に300字以内へ分割し、同形式のPCMを結合する。"""
     spoken = apply_pronunciations(text)
     if not spoken.strip():
@@ -268,7 +269,7 @@ def _irodori_wav(text: str, extra_params: dict, wait_load: bool) -> bytes:
         response = requests.post(
             f"{IRODORI_URL}/synthesize", timeout=_request_timeout(),
             json={"text": chunk,
-                  "voice": IRODORI_HOOK_VOICE if extra_params == HOOK_VOICE_PARAMS else IRODORI_VOICE,
+                  "voice": voice_name,
                   "speed": IRODORI_SPEED * extra_params.get("speedScale", 1.0),
                   "wait_load": wait_load},
         )
@@ -311,16 +312,18 @@ def _failure_detail(error):
 
 
 def synthesize(text: str, output_path, extra_params: dict = None,
-               *, wait_load: bool = True, recovery_timeout: float = 30) -> str:
+               *, wait_load: bool = True, recovery_timeout: float = 30,
+               record_credit: bool = True) -> str:
     """Irodoriを優先。Liveは復旧を最大30秒待ち、その文全体だけフォールバックする。"""
     live = gpu_recovery.active()
     token = _deadline.set(time.monotonic() + recovery_timeout if live else None)
     try:
         if TTS_ENGINE == "irodori":
+            voice_name = IRODORI_HOOK_VOICE if extra_params == HOOK_VOICE_PARAMS else IRODORI_VOICE
             recovered = False
             while True:
                 try:
-                    audio = _irodori_wav(text, extra_params or {}, wait_load)
+                    audio = _irodori_wav(text, extra_params or {}, wait_load, voice_name=voice_name)
                 except (requests.RequestException, ValueError, wave.Error, EOFError) as error:
                     detail = _failure_detail(error)
                     loading = '"loading"' in detail or "読み込み中" in detail
@@ -337,10 +340,12 @@ def synthesize(text: str, output_path, extra_params: dict = None,
                 else:
                     Path(output_path).write_bytes(audio)
                     print(f"[TTS] engine=irodori text={text[:40]!r}")
-                    _engines_used.add("irodori")
+                    if record_credit:
+                        _voice_sources.add(("irodori", voice_name))
                     return "irodori"
         _synthesize_voicevox(text, output_path, extra_params)
-        _engines_used.add("voicevox")
+        if record_credit:
+            _voice_sources.add(("voicevox", None))
         return "voicevox"
     finally:
         _deadline.reset(token)
