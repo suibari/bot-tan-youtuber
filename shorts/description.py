@@ -9,7 +9,7 @@ https://maou.audio"""
 
 _CREDITS = """━━━━━━━━━━━━━━━━━━
 【クレジット】
-ボイス: VOICEVOX:春日部つむぎ
+{voice}
 {bgm}
 
 モーションは既製クリップとAI生成の併用です
@@ -25,9 +25,12 @@ https://hub.vroid.com/characters/8989036456159515698/models/8059739950029054425
 
 
 def _credits(bgm_generated: bool) -> str:
-    """BGM の行だけ、その回に生成した曲か固定曲かで差し替える。"""
+    """BGM の行は、その回に生成した曲か固定曲かで差し替える。ボイスの行は、その回に実際に音声を作った
+    エンジンで決める（Irodori が使えなかった文だけ VOICEVOX で読むので、そのときだけ VOICEVOX を書く）。"""
     from common.bgm import CREDIT
-    return _CREDITS.format(bgm=CREDIT if bgm_generated else _BGM_FIXED)
+    from common.voice import engines_used, voice_credit
+    return _CREDITS.format(voice=voice_credit(engines_used()),
+                           bgm=CREDIT if bgm_generated else _BGM_FIXED)
 
 
 def build_description(bgm_generated: bool = False) -> str:
