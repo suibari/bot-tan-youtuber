@@ -189,10 +189,78 @@ from psycopg2.extras import RealDictCursor
 from common import bgm
 from common.db import connect_raw
 import bluesky
+import care_filter
 import night_videos
 
 # 1ネットワークあたりの候補数。プロンプトの投稿一覧が長くなりすぎないように絞る
 POSTS_PER_NETWORK = 15
+
+
+# 除外してから POSTS_PER_NETWORK に絞るので、SQL では多めに取る。
+# 直近1日の採点済み投稿は、いちばん多い日でも全部で70件ほど（2026-12 の実測）
+POSTS_FETCH_LIMIT = 200
+# 紹介する投稿の点数の基準。候補が1件も残らない日だけ、下限まで段階的に下げて探し直す。
+# 実際の点数は 88 / 82 / 78 / 75 / 72 に固まっていて、72点まででほぼ全部の投稿が入る
+SCORE_START = 88
+SCORE_STEP = 4
+SCORE_FLOOR = 72
+
+
+def _query_posts(cur, min_score: int) -> tuple[list[dict], list[dict]]:
+    """min_score 点以上の直近1日の投稿を (Nagi, Bluesky) で返す。除外はまだしない。"""
+    # 今日のNagiの高得点ポスト。mood は気分の採点（-5〜+5）で、本人の修正を優先する
+    cur.execute("""
+        SELECT
+            'nagi'                AS network,
+            p.uri,
+            p.did,
+            p.text                AS post_text,
+            s.score               AS score,
+            p.record_created_at   AS created_at,
+            COALESCE(m.user_valence, m.valence) AS mood,
+            COALESCE(NULLIF(pr.display_name, ''), a.handle, p.did) AS display_name
+        FROM nagi.post_scores s
+        JOIN nagi.posts p ON s.post_uri = p.uri
+        LEFT JOIN nagi.post_moods m ON m.post_uri = p.uri
+        LEFT JOIN nagi.profiles pr ON pr.did = p.did
+        LEFT JOIN nagi.actors a ON a.did = p.did
+        WHERE s.score >= %s
+          AND p.record_created_at >= NOW() - INTERVAL '1 days'
+          AND p.deleted_at IS NULL
+          AND p.kossori = false
+        ORDER BY s.score DESC
+        LIMIT %s
+    """, (min_score, POSTS_FETCH_LIMIT))
+    nagi_rows = [dict(r) for r in cur.fetchall()]
+
+    # 今日の Bluesky の高得点ポスト（botたんが全肯定したもの。1人1行）
+    cur.execute("""
+        SELECT
+            'bsky'      AS network,
+            uri,
+            did,
+            post        AS post_text,
+            score,
+            created_at
+        FROM affirmative_bot.posts
+        WHERE score >= %s
+          AND created_at >= NOW() - INTERVAL '1 days'
+          AND uri IS NOT NULL
+        ORDER BY score DESC, created_at DESC
+        LIMIT %s
+    """, (min_score, POSTS_FETCH_LIMIT))
+    bsky_rows = [dict(r) for r in cur.fetchall()]
+    return nagi_rows, bsky_rows
+
+
+def _select_candidates(rows: list[dict]) -> tuple[list[dict], int]:
+    """重い打ち明けと本文が空の投稿を外し、残りを POSTS_PER_NETWORK 件に絞る。
+
+    戻り値は (候補, つらい話として外した件数)。外した分は次点の投稿で埋まる。
+    """
+    kept = [r for r in rows if not care_filter.should_exclude(r)]
+    usable = [r for r in kept if (r.get("post_text") or "").strip()]
+    return usable[:POSTS_PER_NETWORK], len(rows) - len(kept)
 
 
 def fetch_from_bot_db() -> dict:
@@ -202,6 +270,11 @@ def fetch_from_bot_db() -> dict:
     各行に network（"bsky" / "nagi"）と表示名（display_name）を付ける。
     表示名は動画ポストの添え文に入れる（誰の投稿かが分かる単独のポストにするため）。
 
+    病気・死別などの重い打ち明けは、ここで外す（care_filter）。企画と台本はどちらも
+    この戻り値だけを見るので、企画に失敗したときの台本にも外した投稿は出ない。
+    両ネットワーク合わせて候補が1件も無ければ、点数の基準を SCORE_FLOOR まで下げて探し直す。
+    外した投稿を戻すことはしない。それでも無ければ interactions は空になる。
+
     以前は締めで使う botたん自身の出来事（biorhythm_history）も取っていたが、
     ループする台本にしたときに締めから外した（prompts.py の構成を参照）。
     """
@@ -210,51 +283,20 @@ def fetch_from_bot_db() -> dict:
     conn = connect_raw()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-
-            # 今日のNagiの高得点ポスト
-            cur.execute("""
-                SELECT
-                    'nagi'                AS network,
-                    p.uri,
-                    p.did,
-                    p.text                AS post_text,
-                    s.score               AS score,
-                    p.record_created_at   AS created_at,
-                    COALESCE(NULLIF(pr.display_name, ''), a.handle, p.did) AS display_name
-                FROM nagi.post_scores s
-                JOIN nagi.posts p ON s.post_uri = p.uri
-                LEFT JOIN nagi.profiles pr ON pr.did = p.did
-                LEFT JOIN nagi.actors a ON a.did = p.did
-                WHERE s.score >= 88
-                  AND p.record_created_at >= NOW() - INTERVAL '1 days'
-                  AND p.deleted_at IS NULL
-                  AND p.kossori = false
-                ORDER BY s.score DESC
-                LIMIT %s
-            """, (POSTS_PER_NETWORK,))
-            nagi_rows = [dict(r) for r in cur.fetchall()]
-
-            # 今日の Bluesky の高得点ポスト（botたんが全肯定したもの。1人1行）
-            cur.execute("""
-                SELECT
-                    'bsky'      AS network,
-                    uri,
-                    did,
-                    post        AS post_text,
-                    score,
-                    created_at
-                FROM affirmative_bot.posts
-                WHERE score >= 88
-                  AND created_at >= NOW() - INTERVAL '1 days'
-                  AND uri IS NOT NULL
-                ORDER BY score DESC, created_at DESC
-                LIMIT %s
-            """, (POSTS_PER_NETWORK,))
-            bsky_rows = [dict(r) for r in cur.fetchall()]
+            for min_score in range(SCORE_START, SCORE_FLOOR - 1, -SCORE_STEP):
+                if min_score < SCORE_START:
+                    print(f"[DB] 候補が0件なので、基準を{min_score}点以上に下げて探し直します")
+                nagi_all, bsky_all = _query_posts(cur, min_score)
+                nagi_rows, nagi_excluded = _select_candidates(nagi_all)
+                bsky_rows, bsky_excluded = _select_candidates(bsky_all)
+                # 件数だけを出す。本文と DID は出さない
+                print(f"[除外] つらい話: Bluesky {bsky_excluded}件, Nagi {nagi_excluded}件")
+                if nagi_rows or bsky_rows:
+                    break
     finally:
         conn.close()
 
-    names = bluesky.fetch_display_names([r["did"] for r in bsky_rows])
+    names = bluesky.fetch_display_names([r["did"] for r in bsky_rows]) if bsky_rows else {}
     for r in bsky_rows:
         r["display_name"] = names.get(r["did"]) or r["did"]
 
@@ -265,7 +307,7 @@ def fetch_from_bot_db() -> dict:
             if i < len(rows):
                 interactions.append(rows[i])
 
-    print(f"[DB] Blueskyポスト: {len(bsky_rows)}件, Nagiポスト: {len(nagi_rows)}件")
+    print(f"[DB] Blueskyポスト: {len(bsky_rows)}件, Nagiポスト: {len(nagi_rows)}件（{min_score}点以上）")
     return {"interactions": interactions}
 
 
@@ -572,9 +614,6 @@ def finalize_video(input_webm: str, output_mp4: str,
 
 
 def main():
-    from common.unity_license import ensure
-    from core import UNITY_EXE
-    ensure(UNITY_EXE)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
     tmp_dir = Path(tempfile.gettempdir())
 
@@ -588,9 +627,17 @@ def main():
     try:
         # Step 1: DBからデータ取得
         data = _timed("Step1 DB取得", fetch_from_bot_db)
-        if not data["interactions"]:
-            print("[ERROR] データが取得できませんでした")
+        if not usable_interactions(data):
+            # 台本も録画も始めずに正常終了する。黙って休むと気づけないので Discord に知らせる
+            from common import notify
+            print("[DB] 紹介できる投稿がありません。今日の動画は作りません")
+            notify.warn("夜の動画: 紹介できる投稿が無かったので、今日は動画を作りません"
+                        f"（基準を{SCORE_START}点から{SCORE_FLOOR}点まで下げて探しました）")
             return
+
+        # 録画できないなら、台本を作る前に止める
+        from common.unity_license import ensure
+        ensure(UNITY_EXE)
 
         # corner_context取得（直近に扱ったテーマの除外リスト）
         corner_context = {}
