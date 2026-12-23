@@ -1,6 +1,6 @@
 """夜の動画の候補から、「動画に選ばれる」を OFF にした人の投稿を外す（bot-tan-core #405）。
 
-設定は DID 単位で、Nagi の設定画面と Bluesky の依頼文（「動画に選ばないで」）の両方から切り替わる。
+設定は DID 単位で、切り替えの入口は Nagi の設定画面だけ。止めた人は Nagi・Bluesky の両方の候補から外す。
 正本は bot-tan-core の affirmative_bot.feature_opt_outs（行があれば止めている）で、
 この動画の設定は feature = 'videoSelection'。表と値を変えるときは bot-tan-core の
 packages/database/src/botFeatureSwitches.ts と合わせること。
