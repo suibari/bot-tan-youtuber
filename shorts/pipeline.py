@@ -190,6 +190,7 @@ from common import bgm
 from common.db import connect_raw
 import bluesky
 import night_videos
+import video_opt_out
 
 # 1ネットワークあたりの候補数。プロンプトの投稿一覧が長くなりすぎないように絞る
 POSTS_PER_NETWORK = 15
@@ -200,6 +201,7 @@ def fetch_from_bot_db() -> dict:
 
     夜版は Bluesky に出すので、紹介する投稿も Bluesky と Nagi の両方から取る。
     各行に network（"bsky" / "nagi"）と表示名（display_name）を付ける。
+    「動画に選ばれる」を OFF にした人（bot-tan-core #405）の投稿は外す（video_opt_out.py）。
     表示名は動画ポストの添え文に入れる（誰の投稿かが分かる単独のポストにするため）。
 
     以前は締めで使う botたん自身の出来事（biorhythm_history）も取っていたが、
@@ -251,8 +253,14 @@ def fetch_from_bot_db() -> dict:
                 LIMIT %s
             """, (POSTS_PER_NETWORK,))
             bsky_rows = [dict(r) for r in cur.fetchall()]
+
+            # 「動画に選ばれる」を OFF にした人の投稿は、どちらのネットワークの候補にも入れない（#405）
+            opted_out = video_opt_out.fetch_opted_out_dids(cur)
     finally:
         conn.close()
+
+    nagi_rows = video_opt_out.exclude_opted_out(nagi_rows, opted_out)
+    bsky_rows = video_opt_out.exclude_opted_out(bsky_rows, opted_out)
 
     names = bluesky.fetch_display_names([r["did"] for r in bsky_rows])
     for r in bsky_rows:
