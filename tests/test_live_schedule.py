@@ -5,6 +5,7 @@ import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 
 JST = timezone(timedelta(hours=9))
@@ -48,6 +49,15 @@ class LiveScheduleTest(unittest.TestCase):
         self.assertEqual(starts, [datetime(2026, 9, 27, 21, tzinfo=JST),
                                   datetime(2026, 9, 28, 21, tzinfo=JST)])
         self.assertIn("2026年9月27日（日）21:00", self.schedule.broadcast_text(starts[0])[1])
+
+    def test_broadcast_text_credits_configured_voices_before_recording(self):
+        from common import voice
+        with mock.patch.multiple(voice, TTS_ENGINE="irodori",
+                                 IRODORI_VOICE="tsumugi", IRODORI_HOOK_VOICE="tsumugi"):
+            _, text = self.schedule.broadcast_text(datetime(2026, 12, 5, 21, tzinfo=JST))
+        self.assertIn("Irodori-TTS", text)
+        self.assertIn("VOICEVOX:春日部つむぎ", text)
+        self.assertNotIn("オリジナルボイス", text)
 
 
 if __name__ == "__main__":

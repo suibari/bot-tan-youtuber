@@ -379,4 +379,6 @@ journalctl --user -u bottan-unity-license.service -n 50 --no-pager
 
 本リポジトリのソフトウェアは[MIT License](./LICENSE)で公開しています。音声・背景・BGM・効果音・キャラクター素材には、それぞれの利用条件が適用されます。背景のクレジットは`data/background_credit.txt`、BGMは`data/bgm/CREDIT.md`を参照してください。
 
-音声の利用条件は`bot-tan-tts`のREADMEを参照してください。声は Qwen3-TTS で設計した botたんのオリジナルボイス（`bottan_qc2`）を Irodori-TTS で読んだものです（春日部つむぎの音声を参照にするのはやめました。bot-tan-convo#6）。公開時のボイスのクレジットは`common/voice.py`の`voice_credit()`が作り、その回に Irodori が使えず VOICEVOX で読んだ文があったときだけ`VOICEVOX:春日部つむぎ`を添えます。配信の概要欄は配信前に書くため、常に両方を書きます。
+音声の利用条件は`bot-tan-tts`のREADMEを参照してください。Irodori-TTS の既定の参照音声は、Qwen3-TTS で設計した botたんのオリジナルボイス（`bottan_qc2`）です。既存の環境設定で `IRODORI_VOICE` や `IRODORI_HOOK_VOICE` を指定している場合は、その設定が優先されます。
+
+公開時のボイスのクレジットは`common/voice.py`の`voice_credit()`が作ります。収録時は合成に使ったエンジンと参照音声を記録し、`bottan_qc2` を使ったときにオリジナルボイスの表記を、VOICEVOX で合成したときに`VOICEVOX:春日部つむぎ`を載せます。配信の概要欄は配信前に作るため、設定上使用できる参照音声と VOICEVOX のフォールバックを表記します。
