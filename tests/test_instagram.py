@@ -161,6 +161,15 @@ class CheckTokenTest(unittest.TestCase):
         warn = self.check({"is_valid": False})
         warn.assert_called_once()
 
+    def test_token_check_does_not_follow_redirect_or_log_request_error(self):
+        with mock.patch.dict(os.environ, ENV), \
+             mock.patch.object(instagram.requests, "get",
+                               side_effect=instagram.requests.ConnectionError("dummy-sensitive-detail")) as get, \
+             mock.patch("builtins.print") as log:
+            instagram.check_token(now=1_000_000)
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
+        log.assert_called_once_with("[Instagram] トークンの確認に失敗（投稿は試みます）")
+
 
 class CaptionTest(unittest.TestCase):
     def test_contents(self):
