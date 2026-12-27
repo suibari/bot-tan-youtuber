@@ -13,8 +13,12 @@
 
 で同じものを投稿できる。
 
-動画は Bluesky の動画サービス（video.bsky.app）に上げる。PDS の uploadBlob に
-直接上げるより確実に変換・配信される公式の経路。
+動画は bot の PDS へ com.atproto.repo.uploadBlob で直接上げる。動画の正本は PDS の blob で、
+Bluesky は投稿を拾ってから自分で変換する（投稿直後は少しのあいだ再生できないことがある）。
+以前は Bluesky の動画サービスを通していたが、アカウントがテイクダウンされると
+アップロードごと拒否される（2026-12-27）。PDS へ直接なら Bluesky 側の状態に左右されない。
+
+--upload-only を付けると、blob を上げて投稿予定のレコードを表示するところで止まる。
 
 認証は bot のアカウント（BSKY_DID か BLUESKY_HANDLE と、BSKY_APP_PASSWORD か
 BLUESKY_PASSWORD）。DID を優先するのは bsky-affirmative-bot と同じ理由で、
@@ -25,12 +29,13 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
-import time
+import tempfile
 import unicodedata
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import quote, urlparse
+from urllib.parse import quote
 
 import requests
 
@@ -42,16 +47,12 @@ from common.env import env_flag  # noqa: E402  (.env もここで読まれる)
 ENTRYWAY = "https://bsky.social"
 PLC_DIRECTORY = "https://plc.directory"
 PUBLIC_API = "https://public.api.bsky.app"
-VIDEO_SERVICE = "https://video.bsky.app"
-VIDEO_SERVICE_DID = "did:web:video.bsky.app"
 
 POST_MAX_GRAPHEMES = 300
 HASHTAGS = "#全肯定botたん #Bottan"
-# 変換待ちの上限。30秒・16MB の動画で通常は1分以内に終わる
-JOB_TIMEOUT_SEC = 600
-JOB_POLL_SEC = 3
 HTTP_TIMEOUT = 30
 UPLOAD_TIMEOUT = 300
+FASTSTART_TIMEOUT = 60
 
 _URL_RE = re.compile(r"https?://\S+")
 
@@ -239,70 +240,68 @@ class Session:
             raise RuntimeError(f"{nsid} が失敗しました: HTTP {r.status_code} {r.text[:300]}")
         return r.json()
 
-    def service_token(self, aud: str, lxm: str, ttl_sec: int = 1800) -> str:
-        exp = int(time.time()) + ttl_sec
-        return self.get("com.atproto.server.getServiceAuth", aud=aud, lxm=lxm, exp=exp)["token"]
+
+def _faststart(mp4_path: str, out_path: str) -> str:
+    """moov を先頭に移した複製を作り、アップロードするファイルのパスを返す。
+
+    blob をそのまま配信したとき、全部読み終わる前に再生を始められるようにするため。
+    再エンコードはしない。失敗しても動画自体は使えるので、元のファイルで続ける。
+    """
+    try:
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", mp4_path,
+                        "-c", "copy", "-movflags", "+faststart", out_path],
+                       check=True, capture_output=True, text=True, timeout=FASTSTART_TIMEOUT)
+        if Path(out_path).stat().st_size > 0:
+            return out_path
+        reason = "出力が空です"
+    except (OSError, subprocess.SubprocessError) as e:
+        reason = (getattr(e, "stderr", None) or str(e))[:300]
+    print(f"[Bluesky] faststart に失敗しました（元のファイルを上げます）: {reason}")
+    return mp4_path
+
+
+def _check_blob(blob: dict | None, size: int) -> dict:
+    """PDS が返した blob が、上げた動画そのものを指しているか確かめる。"""
+    blob = blob if isinstance(blob, dict) else {}
+    ref = blob.get("ref")
+    if not (isinstance(ref, dict) and ref.get("$link")):
+        raise RuntimeError(f"uploadBlob の応答に CID がありません: {blob}")
+    if blob.get("mimeType") != "video/mp4":
+        raise RuntimeError(f"uploadBlob の mimeType が video/mp4 ではありません: {blob}")
+    if blob.get("size") != size:
+        raise RuntimeError(f"uploadBlob のサイズが一致しません（送信 {size} バイト）: {blob}")
+    return blob
 
 
 def upload_video(sess: Session, mp4_path: str) -> dict:
-    """動画サービスへ上げ、変換が終わった blob を返す。"""
-    pds_host = urlparse(sess.pds).hostname
-    upload_token = sess.service_token(f"did:web:{pds_host}", "com.atproto.repo.uploadBlob")
-    size = Path(mp4_path).stat().st_size
-
-    # 1日の上限（本数・容量）に掛かっていないか先に確かめる。掛かっていたら上げても弾かれる
-    limits_token = sess.service_token(VIDEO_SERVICE_DID, "app.bsky.video.getUploadLimits")
-    r = requests.get(f"{VIDEO_SERVICE}/xrpc/app.bsky.video.getUploadLimits",
-                     headers={"Authorization": f"Bearer {limits_token}"}, timeout=HTTP_TIMEOUT)
-    if r.ok and r.json().get("canUpload") is False:
-        raise RuntimeError(f"Bluesky の動画アップロード上限に達しています: {r.json()}")
-
-    name = f"bottan_night_{int(time.time())}.mp4"
-    print(f"[Bluesky] 動画をアップロード中（{size / 1e6:.1f}MB）...")
-    with open(mp4_path, "rb") as f:
-        r = requests.post(f"{VIDEO_SERVICE}/xrpc/app.bsky.video.uploadVideo",
-                          params={"did": sess.did, "name": name},
-                          headers={"Authorization": f"Bearer {upload_token}",
-                                   "Content-Type": "video/mp4",
-                                   "Content-Length": str(size)},
-                          data=f, timeout=UPLOAD_TIMEOUT)
-    data = r.json() if r.headers.get("content-type", "").startswith("application/json") else {}
-    # 同じ動画を上げ直すと 409 で既存のジョブが返る。そのジョブを待てばよい
-    job = data.get("jobStatus") or data
-    job_id = job.get("jobId")
-    if not job_id:
-        raise RuntimeError(f"uploadVideo が失敗しました: HTTP {r.status_code} {r.text[:300]}")
-
-    deadline = time.time() + JOB_TIMEOUT_SEC
-    while True:
-        if job.get("blob"):
-            print(f"[Bluesky] 変換完了: {job['blob']['ref']['$link']}")
-            return job["blob"]
-        if job.get("state") == "JOB_STATE_FAILED":
-            raise RuntimeError(f"Bluesky の動画変換に失敗しました: {job.get('error') or job}")
-        if time.time() > deadline:
-            raise TimeoutError(f"Bluesky の動画変換が {JOB_TIMEOUT_SEC}秒で終わりませんでした: {job}")
-        time.sleep(JOB_POLL_SEC)
-        r = requests.get(f"{VIDEO_SERVICE}/xrpc/app.bsky.video.getJobStatus",
-                         params={"jobId": job_id}, timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
-        job = r.json().get("jobStatus") or {}
-        print(f"[Bluesky] 変換待ち: {job.get('state')} {job.get('progress', '')}")
+    """動画を PDS へ上げ、投稿に埋め込む blob を返す。"""
+    with tempfile.TemporaryDirectory(prefix="bottan_upload_") as tmp:
+        path = _faststart(mp4_path, str(Path(tmp) / "video.mp4"))
+        size = Path(path).stat().st_size
+        print(f"[Bluesky] 動画を PDS へアップロード中（{size / 1e6:.1f}MB）...")
+        with open(path, "rb") as f:
+            r = requests.post(f"{sess.pds}/xrpc/com.atproto.repo.uploadBlob",
+                              headers={**sess._headers(), "Content-Type": "video/mp4"},
+                              data=f, timeout=UPLOAD_TIMEOUT)
+    if not r.ok:
+        raise RuntimeError(f"uploadBlob が失敗しました: HTTP {r.status_code} {r.text[:300]}")
+    blob = _check_blob(r.json().get("blob"), size)
+    print(f"[Bluesky] アップロード完了: {blob['ref']['$link']}（{size} バイト）")
+    return blob
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def create_video_post(sess: Session, job: dict, blob: dict) -> dict:
-    """動画ポストを作る。返り値は1本目の {uri, cid}（おやすみポストが RP するのはこれ）。"""
-    texts = build_post_texts(job)
+def build_video_record(job: dict, blob: dict) -> dict:
+    """1本目（動画ポスト）のレコード。"""
     alt = (job.get("hook_ja") or "").strip()
     if job.get("hook_en"):
         alt = f"{alt} / {job['hook_en']}".strip(" /")
     langs = ["ja", "en"] if job.get("caption_en") else ["ja"]
 
-    first_text, first_facets = texts[0]
+    first_text, first_facets = build_post_texts(job)[0]
     record = {
         "$type": "app.bsky.feed.post",
         "text": first_text,
@@ -318,20 +317,48 @@ def create_video_post(sess: Session, job: dict, blob: dict) -> dict:
     }
     if first_facets:
         record["facets"] = first_facets
+    return record
+
+
+def build_reply_record(text: str, facets: list[dict], root: dict, parent: dict) -> dict:
+    """2本目以降（1本目に収まらなかった英語）のレコード。"""
+    reply = {"$type": "app.bsky.feed.post", "text": text, "createdAt": _now_iso(),
+             "langs": ["en"], "reply": {"root": root, "parent": parent}}
+    if facets:
+        reply["facets"] = facets
+    return reply
+
+
+def create_video_post(sess: Session, job: dict, blob: dict) -> dict:
+    """動画ポストを作る。返り値は1本目の {uri, cid}（おやすみポストが RP するのはこれ）。"""
+    record = build_video_record(job, blob)
     root = sess.post("com.atproto.repo.createRecord",
                      {"repo": sess.did, "collection": "app.bsky.feed.post", "record": record})
     root = {"uri": root["uri"], "cid": root["cid"]}
 
     parent = root
-    for text, facets in texts[1:]:
-        reply = {"$type": "app.bsky.feed.post", "text": text, "createdAt": _now_iso(),
-                 "langs": ["en"], "reply": {"root": root, "parent": parent}}
-        if facets:
-            reply["facets"] = facets
+    for text, facets in build_post_texts(job)[1:]:
+        reply = build_reply_record(text, facets, root, parent)
         res = sess.post("com.atproto.repo.createRecord",
                         {"repo": sess.did, "collection": "app.bsky.feed.post", "record": reply})
         parent = {"uri": res["uri"], "cid": res["cid"]}
     return root
+
+
+def upload_only(job_path: str) -> dict:
+    """blob を PDS へ上げ、投稿予定のレコードを表示する。投稿・DB・通知・JSON には触れない。
+
+    どのレコードからも参照されない blob は、PDS がしばらくして片付ける。
+    """
+    job = json.loads(Path(job_path).read_text())
+    blob = upload_video(Session(), job["mp4"])
+    pending = {"uri": "（1本目の投稿後に決まる）", "cid": "（同左）"}
+    records = [build_video_record(job, blob)]
+    records += [build_reply_record(text, facets, pending, pending)
+                for text, facets in build_post_texts(job)[1:]]
+    for i, record in enumerate(records, 1):
+        print(f"--- {i}本目（投稿予定）---\n{json.dumps(record, ensure_ascii=False, indent=2)}")
+    return blob
 
 
 def post_from_job(job_path: str) -> dict:
@@ -385,12 +412,18 @@ def _record(job: dict, job_path: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="夜の動画を Bluesky に投稿する")
     ap.add_argument("--from", dest="job", required=True, help="pipeline.py が書いた投稿用 JSON")
-    ap.add_argument("--dry-run", action="store_true", help="本文を表示するだけで投稿しない")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="本文を表示するだけで投稿しない")
+    mode.add_argument("--upload-only", action="store_true",
+                      help="動画を PDS へ上げ、投稿予定のレコードを表示して終わる（投稿しない）")
     args = ap.parse_args()
     if args.dry_run or env_flag("SKIP_BLUESKY"):
         job = json.loads(Path(args.job).read_text())
         for i, (text, facets) in enumerate(build_post_texts(job), 1):
             print(f"--- {i}本目（{grapheme_len(text)}字）---\n{text}\nfacets={facets}")
+        return 0
+    if args.upload_only:
+        upload_only(args.job)
         return 0
     post_from_job(args.job)
     return 0
