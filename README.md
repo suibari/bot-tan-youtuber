@@ -104,6 +104,16 @@ run_live.sh      ライブ配信の起動
 
 `data/chibi/`のPNGと`data/se/`の効果音を使って山場を演出します。素材がない演出は省略します。`SKIP_BLUESKY=true`では投稿を省略し、MP4と投稿用JSONを残します。夜版では`SKIP_YOUTUBE=true`も同じ意味です。
 
+動画はbotのPDSへ`com.atproto.repo.uploadBlob`で直接アップロードし、返ったblobを`app.bsky.embed.video`で投稿します（`shorts/bluesky.py`）。Blueskyの動画サービス（`video.bsky.app`）は使いません。アップロードの直前に、再エンコードせずmoovを先頭へ移します（失敗したら元のファイルを上げます）。Bluesky側の変換は投稿のあとに走るため、投稿直後は再生できないことがあります。
+
+収録済みの動画は投稿用JSONから投稿できます。投稿するとJSONに`posted`が書き戻り、同じJSONでは二重に投稿しません。
+
+```bash
+./venv/bin/python shorts/bluesky.py --from /tmp/bottan_XXXX_bluesky.json --dry-run      # 本文を表示するだけ
+./venv/bin/python shorts/bluesky.py --from /tmp/bottan_XXXX_bluesky.json --upload-only  # blobを上げ、投稿予定のレコードを表示して終わる
+./venv/bin/python shorts/bluesky.py --from /tmp/bottan_XXXX_bluesky.json                # 投稿する
+```
+
 ### 3.2 朝の作品紹介Shorts
 
 曜日ごとのテーマ（月: 新作アニメ、火: 名作アニメ、水: 新曲、木: 新作ゲーム、金: 新作映画、土: 名作映画、日: 新作ドラマ）で作品を1本選び、約30秒の紹介動画を生成してYouTubeへ投稿します。対応は`shorts/pickup_sources.py`の`WEEKDAY_THEMES`です。
