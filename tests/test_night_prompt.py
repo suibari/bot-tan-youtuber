@@ -128,6 +128,21 @@ class PostListTest(unittest.TestCase):
         self.assertIsNone(pipeline.pick_source_post(data, None))
 
 
+class SelectionRulesTest(unittest.TestCase):
+    """重い打ち明けは選ばせず、前向きな投稿は選べるままにする（issue #21）。
+
+    候補からはコードで外す（shorts/care_filter.py）。語句で拾えない分をここで避けさせる。
+    """
+
+    def test_both_prompts_avoid_heavy_disclosures(self):
+        for prompt in (build(), prompts.build_plan_prompt(DATA)):
+            self.assertIn("重くつらい話の打ち明け", prompt)
+            self.assertIn("小さな失敗や日常の迷い", prompt)
+            self.assertIn("前を向いている投稿は選んでよい", prompt)
+            self.assertNotIn("弱さや迷いが正直に", prompt)
+            self.assertNotIn("複雑な感情", prompt)
+
+
 class TypeRotationTest(unittest.TestCase):
     """②の2ステップ目は日替わりの型で書かせる。
 
