@@ -25,6 +25,9 @@ export PYTHONPATH="$SCRIPT_DIR${PYTHONPATH:+:$PYTHONPATH}"
 # 2026-10-04 の夜版はこれで録画ファイルが出ずに落ちた
 ulimit -n "$(ulimit -Hn)" 2>/dev/null || true
 
+# テイクダウン中の一時停止（2026-12-27）
+if [ -f "$SCRIPT_DIR/.pause-night-bluesky" ]; then echo "[pause] 夜版をスキップします"; exit 0; fi
+
 mkdir -p "$SCRIPT_DIR/logs"
 
 # 引数から環境変数をセット (KEY=VALUE 形式)
