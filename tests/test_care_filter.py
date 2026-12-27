@@ -77,8 +77,9 @@ def post(network, n, text="散歩した", score=88, mood=None):
 class FakeCursor:
     """score の下限と LIMIT だけを本物と同じに効かせる。"""
 
-    def __init__(self, nagi, bsky):
+    def __init__(self, nagi, bsky, opted_out=()):
         self.rows, self.queries = {"nagi": nagi, "bsky": bsky}, []
+        self.opted_out = opted_out
 
     def __enter__(self):
         return self
@@ -86,11 +87,18 @@ class FakeCursor:
     def __exit__(self, *_):
         return False
 
-    def execute(self, sql, params):
+    def execute(self, sql, params=None):
+        if "feature_opt_outs" in sql:           # 「動画に選ばれる」を OFF にした人（video_opt_out）
+            self.result = ([{"present": True}] if "to_regclass" in sql
+                           else [{"did": did} for did in self.opted_out])
+            return
         network = "nagi" if "nagi.posts" in sql else "bsky"
         min_score, limit = params
         self.queries.append((network, min_score, sql))
         self.result = [r for r in self.rows[network] if r["score"] >= min_score][:limit]
+
+    def fetchone(self):
+        return self.result[0]
 
     def fetchall(self):
         return self.result
@@ -100,17 +108,17 @@ class FakeCursor:
 
 
 @contextlib.contextmanager
-def fake_db(nagi=(), bsky=()):
-    cur, conn = FakeCursor(list(nagi), list(bsky)), mock.Mock()
+def fake_db(nagi=(), bsky=(), opted_out=()):
+    cur, conn = FakeCursor(list(nagi), list(bsky), opted_out), mock.Mock()
     conn.cursor.return_value = cur
     with mock.patch.object(pipeline, "connect_raw", return_value=conn), \
          mock.patch.object(pipeline.bluesky, "fetch_display_names", return_value={}):
         yield cur
 
 
-def fetch(nagi=(), bsky=()):
+def fetch(nagi=(), bsky=(), opted_out=()):
     out = io.StringIO()
-    with fake_db(nagi, bsky) as cur, contextlib.redirect_stdout(out):
+    with fake_db(nagi, bsky, opted_out) as cur, contextlib.redirect_stdout(out):
         data = pipeline.fetch_from_bot_db()
     return data["interactions"], out.getvalue(), cur
 
@@ -166,6 +174,23 @@ class LowerTheBarTest(unittest.TestCase):
         rows, _, cur = fetch([post("nagi", 1, HEAVY), post("nagi", 2, score=71)])
         self.assertEqual(rows, [])
         self.assertEqual(cur.scores(), [88, 84, 80, 76, 72])
+
+
+class OptOutTest(unittest.TestCase):
+    """「動画に選ばれる」を OFF にした人（bot-tan-core #405）の除外との組み合わせ。"""
+
+    def test_opted_out_posts_are_replaced_by_the_next_ones(self):
+        nagi, bsky = [post("nagi", i) for i in range(20)], [post("bsky", i) for i in range(20)]
+        rows, _, _ = fetch(nagi, bsky, opted_out=["did:plc:secret0"])
+        for network in ("nagi", "bsky"):
+            self.assertEqual([r["post_text"] for r in rows if r["network"] == network],
+                             [f"散歩した{i}" for i in range(1, 16)])
+
+    def test_the_bar_goes_down_when_only_opted_out_or_heavy_posts_are_left(self):
+        rows, _, cur = fetch([post("nagi", 1), post("nagi", 2, HEAVY), post("nagi", 3, score=82)],
+                             [post("bsky", 1)], opted_out=["did:plc:secret1"])
+        self.assertEqual(cur.scores(), [88, 84, 80])
+        self.assertEqual([r["post_text"] for r in rows], ["散歩した3"])
 
 
 class MainWithoutCandidatesTest(unittest.TestCase):

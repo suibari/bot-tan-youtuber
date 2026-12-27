@@ -191,6 +191,7 @@ from common.db import connect_raw
 import bluesky
 import care_filter
 import night_videos
+import video_opt_out
 
 # 1ネットワークあたりの候補数。プロンプトの投稿一覧が長くなりすぎないように絞る
 POSTS_PER_NETWORK = 15
@@ -268,6 +269,7 @@ def fetch_from_bot_db() -> dict:
 
     夜版は Bluesky に出すので、紹介する投稿も Bluesky と Nagi の両方から取る。
     各行に network（"bsky" / "nagi"）と表示名（display_name）を付ける。
+    「動画に選ばれる」を OFF にした人（bot-tan-core #405）の投稿は外す（video_opt_out.py）。
     表示名は動画ポストの添え文に入れる（誰の投稿かが分かる単独のポストにするため）。
 
     病気・死別などの重い打ち明けは、ここで外す（care_filter）。企画と台本はどちらも
@@ -283,12 +285,17 @@ def fetch_from_bot_db() -> dict:
     conn = connect_raw()
     try:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            # 「動画に選ばれる」を OFF にした人の投稿は、どちらのネットワークの候補にも入れない（#405）。
+            # 件数を絞る前・候補の有無を見る前に外す（次点で埋まり、0件なら基準を下げて探し直せる）
+            opted_out = video_opt_out.fetch_opted_out_dids(cur)
             for min_score in range(SCORE_START, SCORE_FLOOR - 1, -SCORE_STEP):
                 if min_score < SCORE_START:
                     print(f"[DB] 候補が0件なので、基準を{min_score}点以上に下げて探し直します")
                 nagi_all, bsky_all = _query_posts(cur, min_score)
-                nagi_rows, nagi_excluded = _select_candidates(nagi_all)
-                bsky_rows, bsky_excluded = _select_candidates(bsky_all)
+                nagi_rows, nagi_excluded = _select_candidates(
+                    video_opt_out.exclude_opted_out(nagi_all, opted_out))
+                bsky_rows, bsky_excluded = _select_candidates(
+                    video_opt_out.exclude_opted_out(bsky_all, opted_out))
                 # 件数だけを出す。本文と DID は出さない
                 print(f"[除外] つらい話: Bluesky {bsky_excluded}件, Nagi {nagi_excluded}件")
                 if nagi_rows or bsky_rows:
